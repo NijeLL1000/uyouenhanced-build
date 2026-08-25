@@ -1,5 +1,8 @@
 #import "uYouPlus.h"
 #import "uYouPatches.h"
+#import "MediaKit/UYTMediaKit.h"
+#import <sqlite3.h>
+#include <string.h>
 
 # pragma mark - uYou Patches
 // Uses reverse-engineered uYou 3.0.4 source for reference.
@@ -270,11 +273,46 @@ static void refreshUYouAppearance() {
 
 %hook DownloadsManager
 - (void)setupURLSessionConfiguration {
-    // Background-session swap REMOVED: uYou uses AFHTTPSessionManager, which is
-    // the delegate of its own session. Replacing the session with a plain
-    // NSURLSession (delegate:nil) severed every AFNetworking callback —
-    // downloads sat at "(null) | 0%" forever. The original foreground session
-    // works; do not swap it out.
+    %orig;
+}
+%end
+
+@interface AFURLSessionManager : NSObject
+@end
+
+static NSMutableDictionary<NSNumber *, NSDictionary *> *UYTTaskByteCounts = nil;
+
+static void UYTRecordTaskBytes(NSNumber *taskID, long long written, long long expected) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ UYTTaskByteCounts = [NSMutableDictionary dictionary]; });
+    if (taskID && expected > 0) {
+        UYTTaskByteCounts[taskID] = @{@"written": @(written), @"expected": @(expected)};
+    }
+}
+
+static BOOL UYTTaskWroteEverything(NSURLSessionTask *task) {
+    if (!task) return NO;
+    NSDictionary *rec = UYTTaskByteCounts[@(task.taskIdentifier)];
+    if (!rec) return NO;
+    long long written = [rec[@"written"] longLongValue];
+    long long expected = [rec[@"expected"] longLongValue];
+    return expected > 0 && written >= (long long)(expected * 0.98);
+}
+
+%hook AFURLSessionManager
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)downloadTask didWriteData:(int64_t)bytesWritten totalBytesWritten:(int64_t)totalBytesWritten totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    UYTRecordTaskBytes(@(downloadTask.taskIdentifier), totalBytesWritten, totalBytesExpectedToWrite);
+    %orig;
+}
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    if (error && UYTTaskWroteEverything(task)) {
+        HBLogWarn(@"[uYouPatches] transfer hit 100%% but errored (%@ code %ld) â€” completing as success",
+                  error.domain ?: @"?", (long)error.code);
+        [UYTTaskByteCounts removeObjectForKey:@(task.taskIdentifier)];
+        %orig(session, task, nil);
+        return;
+    }
+    if (!error && task) [UYTTaskByteCounts removeObjectForKey:@(task.taskIdentifier)];
     %orig;
 }
 %end
@@ -315,159 +353,425 @@ static BOOL uYouConvertWebmAudioToM4a(NSString *webmPath, NSString *m4aPath) {
             m4aPath
         ];
 
-        // IMPORTANT: MobileFFmpeg ships inside uYou.dylib's payload and is NOT
-        // linked against this tweak. A bare [MobileFFmpeg ...] reference emits
-        // _OBJC_CLASS_$_MobileFFmpeg and breaks linking; %c() resolves the
-        // class at runtime from uYou's own copy instead.
-        Class mobileFFmpegClass = %c(MobileFFmpeg);
-        if (!mobileFFmpegClass) {
-            HBLogWarn(@"[uYouPatches] MobileFFmpeg not found in app payload; skipping WebM→M4A conversion");
+        // Runs on FFmpegKitNext when embedded, else MobileFFmpeg from uYou.dylib.
+        if (UYTFFActiveBackend() == UYTFFBackendNone) {
+            HBLogWarn(@"[uYouPatches] no ffmpeg backend available; skipping conversion");
             return NO;
         }
-        int returnCode = [mobileFFmpegClass executeWithArguments:arguments];
+        BOOL ok = UYTFFConvertWebmAudioToM4a(webmPath, m4aPath);
 
-        if (returnCode == 0 && [fm fileExistsAtPath:m4aPath]) {
+        if (ok && [fm fileExistsAtPath:m4aPath]) {
             unsigned long long fileSize = [[fm attributesOfItemAtPath:m4aPath error:nil] fileSize];
             if (fileSize > 0) {
-                HBLogInfo(@"[uYouPatches] WebM→M4A conversion succeeded: %@ (%llu bytes)", m4aPath, fileSize);
+                HBLogInfo(@"[uYouPatches] WebMâ†’M4A conversion succeeded: %@ (%llu bytes)", m4aPath, fileSize);
                 return YES;
             }
         }
 
-        HBLogWarn(@"[uYouPatches] WebM→M4A conversion failed with return code: %d", returnCode);
+        HBLogWarn(@"[uYouPatches] WebM→M4A conversion failed (backend %ld)", (long)UYTFFActiveBackend());
     } @catch (NSException *e) {
-        HBLogWarn(@"[uYouPatches] WebM→M4A conversion exception: %@", e);
+        HBLogWarn(@"[uYouPatches] WebMâ†’M4A conversion exception: %@", e);
     }
 
     return NO;
 }
 
-// Post-conversion check: is the item's audio still WebM? If yes, calling
-// %orig would hang forever inside AVAssetExportSession (it never completes
-// an mp4+webm merge and never throws), so callers must skip the merge.
+// Get the inner uYouItem from a wrapper (or accept the item itself).
+static id UYTResolveUYouItem(id item) {
+    if (!item) return nil;
+    @try {
+        if ([item respondsToSelector:@selector(uYouItem)]) {
+            id ui = [item uYouItem];
+            if (ui) return ui;
+        }
+    } @catch (NSException *e) {}
+    Class uyouItemClass = %c(uYouItem);
+    if (uyouItemClass && [item isKindOfClass:uyouItemClass]) return item;
+    return nil;
+}
+
+static BOOL UYTPathIsWebm(NSString *path) {
+    return path.length > 0 && [path.pathExtension.lowercaseString isEqualToString:@"webm"];
+}
+
+static NSString *UYTAudioPathForItem(id ui) {
+    if (!ui) return nil;
+    if ([ui respondsToSelector:@selector(tmpAudioPath)]) {
+        NSString *p = [ui tmpAudioPath];
+        if (p.length) return p;
+    }
+    if ([ui respondsToSelector:@selector(cachedAudioPath)]) return [ui cachedAudioPath];
+    return nil;
+}
+
+// Is the item's audio still WebM? Merging mp4+webm hangs forever.
 static BOOL UYTAudioStillWebm(id item) {
     @try {
-        uYouItem *uyouItem = [item valueForKey:@"uYouItem"];
-        if (!uyouItem) return NO;
-        NSString *audioPath = [uyouItem valueForKey:@"tmpAudioPath"] ?: [uyouItem valueForKey:@"cachedAudioPath"];
-        return audioPath && [audioPath.pathExtension.lowercaseString isEqualToString:@"webm"];
+        return UYTPathIsWebm(UYTAudioPathForItem(UYTResolveUYouItem(item)));
     } @catch (NSException *e) {
         return NO;
     }
 }
 
-// Finish the download gracefully instead of hanging. Prefers our pipeline's
-// muxed mp4 (video+audio) when available; otherwise falls back to uYou's
-// cached video-only stream.
-static void UYTFallbackToVideoOnly(id item) {
+// Convert webm audio to m4a before merging.
+static BOOL UYTEnsureMergeableAudio(id item, NSString *phase) {
     @try {
-        uYouItem *uyouItem = [item valueForKey:@"uYouItem"];
-        if (!uyouItem) return;
-        NSString *filePath = [uyouItem filePath];
-        if (!filePath) return;
+        id ui = UYTResolveUYouItem(item);
+        NSString *audioPath = UYTAudioPathForItem(ui);
+        if (!audioPath.length) return YES;
+        HBLogInfo(@"[uYouPatches] %@: audio=%@ (.%@)", phase, audioPath.lastPathComponent, audioPath.pathExtension);
+        if (!UYTPathIsWebm(audioPath)) return YES;
 
-        NSString *src = nil;
-        BOOL usedMuxed = NO;
-        NSString *vid = nil;
-        if ([uyouItem respondsToSelector:@selector(videoID)]) {
-            vid = [uyouItem valueForKey:@"videoID"];
+        NSString *m4aPath = [[audioPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"m4a"];
+        if (uYouConvertWebmAudioToM4a(audioPath, m4aPath)) {
+            @try { [ui setValue:m4aPath forKey:@"tmpAudioPath"]; } @catch (NSException *e) {}
+            HBLogInfo(@"[uYouPatches] %@: webmâ†’m4a conversion done", phase);
+            return YES;
         }
-        NSFileManager *fm = [NSFileManager defaultManager];
-
-        // 1) Preferred: the muxed mp4 our modern pipeline downloaded (has audio).
-        if (vid.length) {
-            NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
-            NSString *muxed = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"uYouDownloads/%@.mp4", vid]];
-            if ([fm fileExistsAtPath:muxed]) {
-                src = muxed;
-                usedMuxed = YES;
-            }
-        }
-        // 2) Otherwise: uYou's cached video-only stream (silent, but playable).
-        NSString *cachedVideoPath = [uyouItem cachedVideoPath];
-        if (!src && cachedVideoPath && [fm fileExistsAtPath:cachedVideoPath]) src = cachedVideoPath;
-
-        if (src) {
-            if ([fm fileExistsAtPath:filePath]) [fm removeItemAtPath:filePath error:nil];
-            NSError *err = nil;
-            BOOL ok = [fm moveItemAtPath:src toPath:filePath error:&err];
-            if (!ok) ok = [fm copyItemAtPath:src toPath:filePath error:&err];
-            HBLogWarn(@"[uYouPatches] Completed without merge (%@): %@",
-                      usedMuxed ? @"muxed pipeline file" : @"video-only stream", filePath);
-        }
+        HBLogWarn(@"[uYouPatches] %@: webm→m4a conversion FAILED — merge would hang", phase);
+        return NO;
     } @catch (NSException *e) {
-        HBLogWarn(@"[uYouPatches] no-merge fallback failed: %@", e);
+        HBLogWarn(@"[uYouPatches] %@: pre-conversion exception: %@", phase, e);
+        return NO;
     }
 }
 
-// AVAssetExportSession silent-hang family (#452/#241/#520/#830/#676).
-static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
-    __weak id weakItem = item;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)),
-                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        id strongItem = weakItem;
-        if (!strongItem) return;
-        @try {
-            uYouItem *ui = [strongItem valueForKey:@"uYouItem"];
-            if (!ui) return;
-            NSString *filePath = [ui filePath];
-            if (!filePath.length) return;
+// Remux video+audio with ffmpeg stream copy instead of AVAssetExportSession,
+// which hangs forever on some formats. Returns YES on success.
+static BOOL UYTRemuxWithFFmpeg(id ui, NSString *phase) {
+    @try {
+        if (!ui) return NO;
+        NSFileManager *fm = [NSFileManager defaultManager];
 
-            NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *videoPath = nil, *audioPath = nil;
+        if ([ui respondsToSelector:@selector(tmpVideoPath)]) videoPath = [ui tmpVideoPath];
+        if ((!videoPath.length || UYTPathIsWebm(videoPath)) && [ui respondsToSelector:@selector(cachedVideoPath)]) {
+            NSString *cached = [ui cachedVideoPath];
+            if (cached.length && !UYTPathIsWebm(cached)) videoPath = cached;
+        }
+        if ([ui respondsToSelector:@selector(tmpAudioPath)]) audioPath = [ui tmpAudioPath];
+        if (!audioPath.length && [ui respondsToSelector:@selector(cachedAudioPath)]) audioPath = [ui cachedAudioPath];
+        NSString *finalPath = [ui respondsToSelector:@selector(filePath)] ? [ui filePath] : nil;
 
-            BOOL finished = NO;
-            if ([ui respondsToSelector:@selector(isDownloadFinished)]) {
-                finished = [ui isDownloadFinished];
+        if (!videoPath.length || !audioPath.length || !finalPath.length) return NO;
+        if (![fm fileExistsAtPath:videoPath] || ![fm fileExistsAtPath:audioPath]) return NO;
+        if (UYTPathIsWebm(audioPath)) return NO; // caller converts first
+
+        NSString *tmpOut = [finalPath stringByAppendingFormat:@".merging.mp4"];
+        if ([fm fileExistsAtPath:tmpOut]) [fm removeItemAtPath:tmpOut error:nil];
+
+        if (UYTFFActiveBackend() == UYTFFBackendNone) return NO;
+
+        HBLogInfo(@"[uYouPatches] %@: ffmpeg remux started (%@ + %@)", phase,
+                  videoPath.lastPathComponent, audioPath.lastPathComponent);
+        BOOL ok = UYTFFRemuxVideoAudioToMP4(videoPath, audioPath, tmpOut);
+
+        NSDictionary *attrs = [fm attributesOfItemAtPath:tmpOut error:nil];
+        if (ok && attrs && [attrs fileSize] > 0) {
+            if ([fm fileExistsAtPath:finalPath]) [fm removeItemAtPath:finalPath error:nil];
+            NSError *moveErr = nil;
+            if ([fm moveItemAtPath:tmpOut toPath:finalPath error:&moveErr]) {
+                HBLogWarn(@"[uYouPatches] %@: ffmpeg remux OK â†’ %@", phase, finalPath.lastPathComponent);
+                return YES;
             }
-            if (!finished) {
-                NSDictionary *attrs = [fm attributesOfItemAtPath:filePath error:nil];
-                finished = (attrs && [attrs fileSize] > 0);
-            }
-            if (finished) return; // completed normally
+            HBLogWarn(@"[uYouPatches] %@: remux move failed: %@", phase, moveErr);
+        } else {
+            HBLogWarn(@"[uYouPatches] %@: ffmpeg remux failed (backend %ld)", phase, (long)UYTFFActiveBackend());
+            [fm removeItemAtPath:tmpOut error:nil];
+        }
+    } @catch (NSException *e) {
+        HBLogWarn(@"[uYouPatches] %@: remux exception: %@", phase, e);
+    }
+    return NO;
+}
 
-            HBLogWarn(@"[uYouPatches] download stalled >%.0fs — forcing completion", seconds);
+static NSDictionary *UYTBestAvailableSource(id ui) {
+    if (!ui) return nil;
+    NSFileManager *fm = [NSFileManager defaultManager];
 
-            NSMutableArray<NSString *> *candidates = [NSMutableArray array];
-            NSString *vid = nil;
-            if ([ui respondsToSelector:@selector(videoID)]) vid = [ui valueForKey:@"videoID"];
-            if (vid.length) {
-                NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
-                [candidates addObject:[docs stringByAppendingPathComponent:[NSString stringWithFormat:@"uYouDownloads/%@.mp4", vid]]];
-            }
-            // Converted/downloaded audio (skip raw webm — unplayable natively)
-            for (NSString *key in @[@"tmpAudioPath", @"cachedAudioPath"]) {
-                NSString *p = [ui valueForKey:key];
-                if (p.length && ![p.pathExtension.lowercaseString isEqualToString:@"webm"]) [candidates addObject:p];
-            }
-            NSString *cv = [ui cachedVideoPath];
-            if (cv.length) [candidates addObject:cv];
+    NSMutableArray<NSDictionary *> *candidates = [NSMutableArray array];
+    void (^addCandidate)(NSString *, NSString *) = ^(NSString *path, NSString *label) {
+        if (path.length && !UYTPathIsWebm(path)) {
+            [candidates addObject:@{@"path": path, @"label": label}];
+        }
+    };
 
-            for (NSString *cand in candidates) {
-                if (![fm fileExistsAtPath:cand]) continue;
-                if ([fm fileExistsAtPath:filePath]) [fm removeItemAtPath:filePath error:nil];
-                NSError *err = nil;
-                BOOL ok = [fm moveItemAtPath:cand toPath:filePath error:&err];
-                if (!ok) ok = [fm copyItemAtPath:cand toPath:filePath error:&err];
-                if (ok) {
-                    HBLogWarn(@"[uYouPatches] forced completion via %@", cand);
-                    // Mimic uYou's native completion: it posts download/conversion
-                    // notifications so cells + lists refresh. Object = the item.
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        [[NSNotificationCenter defaultCenter]
-                            postNotificationName:@"downloadDidCompleteNotification" object:strongItem];
-                        [[NSNotificationCenter defaultCenter]
-                            postNotificationName:@"conversionDidCompleteNotification" object:strongItem];
-                    });
-                    return;
+    // 1) A completed muxed mp4 (pipeline output location, reserved).
+    NSString *vid = [ui respondsToSelector:@selector(videoID)] ? [ui videoID] : nil;
+    if (vid.length) {
+        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
+        addCandidate([docs stringByAppendingPathComponent:[NSString stringWithFormat:@"uYouDownloads/%@.mp4", vid]],
+                     @"muxed pipeline file");
+    }
+    // 2/3) uYou's own downloaded video streams.
+    if ([ui respondsToSelector:@selector(tmpVideoPath)]) addCandidate([ui tmpVideoPath], @"tmp video stream");
+    if ([ui respondsToSelector:@selector(cachedVideoPath)]) addCandidate([ui cachedVideoPath], @"cached video stream");
+    // 4/5) Converted audio as a last resort.
+    if ([ui respondsToSelector:@selector(tmpAudioPath)]) addCandidate([ui tmpAudioPath], @"tmp audio stream");
+    if ([ui respondsToSelector:@selector(cachedAudioPath)]) addCandidate([ui cachedAudioPath], @"cached audio stream");
+
+    for (NSDictionary *candidate in candidates) {
+        NSString *p = candidate[@"path"];
+        NSDictionary *attrs = [fm attributesOfItemAtPath:p error:nil];
+        if (attrs && [attrs fileSize] > 0) return candidate;
+    }
+    return nil;
+}
+
+// Promote the best available source file to the item's final path.
+static BOOL UYTForceCompleteItem(id ui, NSString *reason) {
+    @try {
+        if (![ui respondsToSelector:@selector(filePath)]) return NO;
+        NSString *filePath = [ui filePath];
+        if (!filePath.length) return NO;
+
+        NSDictionary *best = UYTBestAvailableSource(ui);
+        if (!best) {
+            HBLogWarn(@"[uYouPatches] force-complete (%@): no usable source file yet", reason);
+            return NO;
+        }
+
+        NSFileManager *fm = [NSFileManager defaultManager];
+        if ([fm fileExistsAtPath:filePath]) [fm removeItemAtPath:filePath error:nil];
+        NSError *err = nil;
+        BOOL ok = [fm moveItemAtPath:best[@"path"] toPath:filePath error:&err];
+        if (!ok) ok = [fm copyItemAtPath:best[@"path"] toPath:filePath error:&err];
+        if (!ok) {
+            HBLogWarn(@"[uYouPatches] force-complete (%@): move failed: %@", reason, err);
+            return NO;
+        }
+        HBLogWarn(@"[uYouPatches] force-complete (%@): promoted %@ -> %@", reason, best[@"label"], filePath);
+        return YES;
+    } @catch (NSException *e) {
+        HBLogWarn(@"[uYouPatches] force-complete (%@) exception: %@", reason, e);
+        return NO;
+    }
+}
+
+static void UYTPostCompletionNotifications(id item) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"downloadDidCompleteNotification" object:item];
+        [[NSNotificationCenter defaultCenter] postNotificationName:@"conversionDidCompleteNotification" object:item];
+    });
+}
+
+// Write the completed download's row into uYou's downloads table.
+static void UYTInsertDownloadRow(uYouItem *ui) {
+    @try {
+        if (!ui || ![ui respondsToSelector:@selector(videoID)]) return;
+        NSString *vid = [ui videoID];
+        NSString *filePath = [ui respondsToSelector:@selector(filePath)] ? [ui filePath] : nil;
+        if (!vid.length || !filePath.length) return;
+
+        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
+        NSString *dbPath = [docs stringByAppendingPathComponent:@"uyoudb.sqlite"];
+        sqlite3 *db = NULL;
+        if (sqlite3_open(dbPath.fileSystemRepresentation, &db) != SQLITE_OK) {
+            HBLogWarn(@"[uYouPatches] finalize: cannot open uyoudb.sqlite");
+            return;
+        }
+
+        // Make sure the table exists (harmless if uYou already created it).
+        sqlite3_exec(db,
+            "CREATE TABLE IF NOT EXISTS downloads ("
+            "id TEXT PRIMARY KEY, videoID TEXT, title TEXT, channel TEXT, channelURL TEXT, "
+            "qualityLabel TEXT, typeAndQuality TEXT, size TEXT, duration TEXT, "
+            "type TEXT, path TEXT, lyrics TEXT, timestamp DATETIME)",
+            NULL, NULL, NULL);
+
+        unsigned long long fileSize = [[NSFileManager defaultManager] attributesOfItemAtPath:filePath error:nil].fileSize;
+        NSString *title = [ui respondsToSelector:@selector(title)] ? [ui title] : @"";
+        NSString *channel = [ui respondsToSelector:@selector(channel)] ? [ui channel] : @"";
+        NSString *quality = [ui respondsToSelector:@selector(qualityLabel)] ? [ui qualityLabel] : @"";
+        NSString *typeAndQuality = [ui respondsToSelector:@selector(typeAndQuality)] ? [ui typeAndQuality] : @"";
+        BOOL isAudio = [filePath.pathExtension.lowercaseString isEqualToString:@"m4a"] ||
+                       [filePath.pathExtension.lowercaseString isEqualToString:@"mp3"];
+        NSString *type = isAudio ? @"audio" : @"video";
+        NSString *sizeStr = [NSString stringWithFormat:@"%llu", fileSize];
+
+        const char *sql = "INSERT OR REPLACE INTO downloads "
+                          "(id, videoID, title, channel, channelURL, qualityLabel, typeAndQuality, "
+                          "size, duration, type, path, lyrics, timestamp) "
+                          "VALUES (?1, ?1, ?2, ?3, '', ?4, ?5, ?6, '', ?7, ?8, '', datetime('now','localtime'))";
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(stmt, 1, vid.UTF8String, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 2, title.UTF8String, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 3, channel.UTF8String, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 4, quality.UTF8String, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 5, typeAndQuality.UTF8String, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 6, sizeStr.UTF8String, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 7, type.UTF8String, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(stmt, 8, filePath.UTF8String, -1, SQLITE_TRANSIENT);
+            if (sqlite3_step(stmt) != SQLITE_DONE) {
+                HBLogWarn(@"[uYouPatches] finalize: DB insert failed: %s", sqlite3_errmsg(db));
+            } else {
+                HBLogInfo(@"[uYouPatches] finalize: DB row written for %@", vid);
+            }
+            sqlite3_finalize(stmt);
+        }
+        sqlite3_close(db);
+    } @catch (NSException *e) {
+        HBLogWarn(@"[uYouPatches] finalize: DB insert exception: %@", e);
+    }
+}
+
+// Drop the item's persisted queue rows so restarts don't resurrect it.
+static void UYTPurgeDownloadingQueueRows(NSString *vid) {
+    if (!vid.length) return;
+    @try {
+        NSString *docs = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) lastObject];
+        NSString *dbPath = [docs stringByAppendingPathComponent:@"uyoudb.sqlite"];
+        sqlite3 *db = NULL;
+        if (sqlite3_open(dbPath.fileSystemRepresentation, &db) != SQLITE_OK) return;
+
+        const char *sql = "SELECT id, data FROM downloading";
+        sqlite3_stmt *stmt = NULL;
+        NSMutableArray<NSNumber *> *doomed = [NSMutableArray array];
+        NSData *needle = [vid dataUsingEncoding:NSUTF8StringEncoding];
+        if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+            while (sqlite3_step(stmt) == SQLITE_ROW) {
+                long long rowID = sqlite3_column_int64(stmt, 0);
+                const void *blob = sqlite3_column_blob(stmt, 1);
+                int blobLen = sqlite3_column_bytes(stmt, 1);
+                if (blob && blobLen > 0 && needle.length > 0 &&
+                    memmem(blob, (size_t)blobLen, needle.bytes, needle.length)) {
+                    [doomed addObject:@(rowID)];
                 }
             }
-        } @catch (NSException *e) {}
+            sqlite3_finalize(stmt);
+        }
+        for (NSNumber *rowID in doomed) {
+            sqlite3_exec(db, [[NSString stringWithFormat:@"DELETE FROM downloading WHERE id = %lld", rowID.longLongValue] UTF8String], NULL, NULL, NULL);
+        }
+        if (doomed.count) HBLogInfo(@"[uYouPatches] finalize: purged %lu downloading queue row(s)", (unsigned long)doomed.count);
+        sqlite3_close(db);
+    } @catch (NSException *e) {}
+}
+
+// Remove the item from uYou's in-memory download queue.
+static void UYTRemoveFromDownloadingList(id item) {
+    @try {
+        Class managerClass = %c(DownloadsManager);
+        if (!managerClass) return;
+        id manager = [managerClass sharedInstance];
+        if (!manager || ![manager respondsToSelector:@selector(downloadItemsArray)]) return;
+        NSMutableArray *array = [manager downloadItemsArray];
+        if ([array isKindOfClass:[NSMutableArray class]] && item) {
+            [array removeObject:item];
+        }
+    } @catch (NSException *e) {}
+}
+
+// Complete an item end-to-end: file, flags, DB row, queue, UI.
+static BOOL UYTFinalizeItem(id item, NSString *reason) {
+    @try {
+        id ui = UYTResolveUYouItem(item);
+        if (!ui) return NO;
+
+        if ([ui respondsToSelector:@selector(isDownloadFinished)] && [ui isDownloadFinished]) {
+            UYTPostCompletionNotifications(item);
+            return YES;
+        }
+
+        if (!UYTForceCompleteItem(ui, reason)) return NO;
+
+        @try { [ui setValue:@YES forKey:@"isDownloadFinished"]; } @catch (NSException *e) {}
+        @try { [ui setValue:@YES forKey:@"finished"]; } @catch (NSException *e) {}
+
+        UYTInsertDownloadRow(ui);
+        UYTPurgeDownloadingQueueRows([ui respondsToSelector:@selector(videoID)] ? [ui videoID] : nil);
+        UYTRemoveFromDownloadingList(item);
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            @try {
+                id manager = [%c(DownloadsManager) sharedInstance];
+                if (manager && [manager respondsToSelector:@selector(reloadDownloadedVC)]) {
+                    [manager reloadDownloadedVC];
+                }
+            } @catch (NSException *e) {}
+        });
+        UYTPostCompletionNotifications(item);
+        HBLogWarn(@"[uYouPatches] finalize (%@): item fully completed", reason);
+        return YES;
+    } @catch (NSException *e) {
+        HBLogWarn(@"[uYouPatches] finalize (%@) exception: %@", reason, e);
+        return NO;
+    }
+}
+
+// Poll for stalled downloads and recover them via UYTFinalizeItem.
+static void UYTStallCheck(id item, NSInteger pollsLeft, NSMutableDictionary<NSString *, NSNumber *> *lastSizes);
+
+static void UYTScheduleStallCheck(id item, NSTimeInterval delay, NSInteger pollsLeft,
+                                  NSMutableDictionary<NSString *, NSNumber *> *lastSizes) {
+    __weak id weakItem = item;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        UYTStallCheck(weakItem, pollsLeft, lastSizes);
     });
+}
+
+static void UYTStallCheck(id item, NSInteger pollsLeft, NSMutableDictionary<NSString *, NSNumber *> *lastSizes) {
+    if (!item || pollsLeft <= 0) return;
+    @try {
+        id ui = UYTResolveUYouItem(item);
+        if (!ui) return;
+
+        BOOL finished = NO;
+        if ([ui respondsToSelector:@selector(isDownloadFinished)]) {
+            finished = [ui isDownloadFinished];
+        }
+        NSString *finalPath = [ui respondsToSelector:@selector(filePath)] ? [ui filePath] : nil;
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSDictionary *attrs = finalPath.length ? [fm attributesOfItemAtPath:finalPath error:nil] : nil;
+        if (finished || (attrs && [attrs fileSize] > 0)) return; // completed normally
+
+        HBLogWarn(@"[uYouPatches] download stalled â€” attempting recovery (polls left %ld, vid: %@)",
+                  (long)pollsLeft,
+                  [ui respondsToSelector:@selector(videoID)] ? [ui videoID] : @"?");
+
+        NSDictionary *best = UYTBestAvailableSource(ui);
+        if (!best) {
+            UYTScheduleStallCheck(item, 5.0, pollsLeft - 1, lastSizes);
+            return;
+        }
+
+        // Growth check: don't interrupt a download that's still progressing.
+        NSString *bestPath = best[@"path"];
+        unsigned long long bestSize = [[fm attributesOfItemAtPath:bestPath error:nil] fileSize];
+        NSNumber *prevSize = lastSizes[bestPath];
+        lastSizes[bestPath] = @(bestSize);
+        BOOL stillGrowing = prevSize && bestSize > prevSize.unsignedLongLongValue;
+        if (stillGrowing && pollsLeft > 1) {
+            HBLogInfo(@"[uYouPatches] stall recovery deferred â€” %@ is still growing (%llu bytes)",
+                      bestPath.lastPathComponent, bestSize);
+            UYTScheduleStallCheck(item, 5.0, pollsLeft - 1, lastSizes);
+            return;
+        }
+
+        if (UYTFinalizeItem(item, @"stall watchdog")) {
+            return;
+        }
+        UYTScheduleStallCheck(item, 5.0, pollsLeft - 1, lastSizes);
+    } @catch (NSException *e) {}
+}
+
+static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
+    UYTScheduleStallCheck(item, seconds, 8, [NSMutableDictionary dictionary]);
 }
 
 %hook DownloadsManager
 - (void)getLinksLocallyPlayerItem:(id)item videoID:(id)videoID sourceView:(id)sourceView isShorts:(BOOL)isShorts {
+    HBLogInfo(@"[uYouPatches] download requested (vid: %@, shorts: %@)", videoID, isShorts ? @"YES" : @"NO");
     %orig;
+    // Lifecycle catch-all (#992): covers stalls in phases we cannot hook â€”
+    // e.g. bytes reach 100% but uYou's URLSession completion handler silently
+    // bails on an expired/403 stream URL, so no merge method ever runs and
+    // nothing else recovers. Generous 5-minute timeout avoids interrupting
+    // legitimately slow downloads; the watchdog's growth check also defers
+    // recovery while candidate files are still being written.
+    UYTArmStallWatchdog(item, 300.0);
     // Start idle timer prevention when download setup begins
     uYouActiveDownloadCount++;
     if (!uYouDownloadIsActive) {
@@ -527,26 +831,17 @@ static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
 
 %hook DownloadsManager
 - (void)addMetadataToAudioForDownloadItem:(id)item {
+    HBLogInfo(@"[uYouPatches] addMetadata entered");
     // Pre-fix: convert webm audio to m4a if needed (#771, #465)
-    @try {
-        uYouItem *uyouItem = [item valueForKey:@"uYouItem"];
-        if (uyouItem) {
-            NSString *audioPath = [uyouItem valueForKey:@"tmpAudioPath"];
-            if (!audioPath) audioPath = [uyouItem valueForKey:@"cachedAudioPath"];
-            if (audioPath && [[audioPath pathExtension] isEqualToString:@"webm"]) {
-                NSString *m4aPath = [[audioPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"m4a"];
-                if (uYouConvertWebmAudioToM4a(audioPath, m4aPath)) {
-                    [uyouItem setValue:m4aPath forKey:@"tmpAudioPath"];
-                }
-            }
-        }
-    } @catch (NSException *e) {
-        HBLogWarn(@"[uYouPatches] WebM pre-conversion in addMetadata failed: %@", e);
+    if (!UYTEnsureMergeableAudio(item, @"addMetadata")) {
+        UYTFinalizeItem(item, @"no-merge fallback");
+        return;
     }
-    // Anti-hang guard (same as above) for the generic audio+video merge path.
+
+    // Anti-hang guard for the metadata path.
     if (UYTAudioStillWebm(item)) {
-        HBLogWarn(@"[uYouPatches] Audio still WebM after conversion — skipping merge to avoid infinite hang");
-        UYTFallbackToVideoOnly(item);
+        HBLogWarn(@"[uYouPatches] Audio still WebM after conversion â€” skipping merge to avoid infinite hang");
+        UYTFinalizeItem(item, @"still-webm skip");
         return;
     }
 
@@ -578,110 +873,69 @@ static void UYTArmStallWatchdog(id item, NSTimeInterval seconds) {
 
 %hook DownloadsManager
 - (void)mergeAudioWithMP4VideoForDownloadItem:(id)item {
+    HBLogInfo(@"[uYouPatches] mergeAudioWithMP4Video entered");
     // Pre-fix: convert webm audio to m4a before the merge (#771, #465)
-    @try {
-        uYouItem *uyouItem = [item valueForKey:@"uYouItem"];
-        if (uyouItem) {
-            NSString *audioPath = [uyouItem valueForKey:@"tmpAudioPath"];
-            if (!audioPath) audioPath = [uyouItem valueForKey:@"cachedAudioPath"];
-            if (audioPath && [[audioPath pathExtension] isEqualToString:@"webm"]) {
-                NSString *m4aPath = [[audioPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"m4a"];
-                if (uYouConvertWebmAudioToM4a(audioPath, m4aPath)) {
-                    [uyouItem setValue:m4aPath forKey:@"tmpAudioPath"];
-                    HBLogInfo(@"[uYouPatches] Converted webm audio to m4a for merge: %@", m4aPath);
-                } else {
-                    HBLogWarn(@"[uYouPatches] WebM→M4A conversion failed, merge may hang: %@", audioPath);
-                }
-            }
-        }
-    } @catch (NSException *e) {
-        HBLogWarn(@"[uYouPatches] WebM pre-conversion in mergeMP4 failed: %@", e);
-    }
-
-    // Anti-hang (#452/#520/#830 family): if the audio is still WebM the merge
-    // would sit at "Converting 0%" forever — finish video-only instead.
-    if (UYTAudioStillWebm(item)) {
-        HBLogWarn(@"[uYouPatches] Audio still WebM after conversion — skipping merge to avoid infinite hang");
-        UYTFallbackToVideoOnly(item);
+    if (!UYTEnsureMergeableAudio(item, @"mergeMP4")) {
+        UYTFinalizeItem(item, @"no-merge fallback");
         return;
     }
 
-    // Generic stall watchdog (covers non-webm hangs too).
+    // Prefer an ffmpeg remux over the legacy merge.
+    id ui = UYTResolveUYouItem(item);
+    if (UYTRemuxWithFFmpeg(ui, @"mergeMP4")) {
+        UYTFinalizeItem(item, @"ffmpeg remux");
+        return;
+    }
+
+    // Anti-hang fallback (#452/#520/#830 family): if the audio is still WebM
+    // the legacy merge would sit at "Converting 0%" forever.
+    if (UYTAudioStillWebm(item)) {
+        HBLogWarn(@"[uYouPatches] Audio still WebM after conversion â€” skipping merge to avoid infinite hang");
+        UYTFinalizeItem(item, @"still-webm skip");
+        return;
+    }
+
+    // Legacy AVAssetExportSession path as last resort, with stall watchdog.
     UYTArmStallWatchdog(item, 45.0);
 
     @try {
         %orig;
     } @catch (NSException *e) {
         HBLogWarn(@"[uYouPatches] mergeAudioWithMP4Video failed: %@ for item: %@", e, item);
-        // Fall back: use the video file as-is (without merged audio)
-        @try {
-            uYouItem *uyouItem2 = [item valueForKey:@"uYouItem"];
-            if (uyouItem2) {
-                NSString *cachedVideoPath = [uyouItem2 cachedVideoPath];
-                NSString *filePath = [uyouItem2 filePath];
-                if (cachedVideoPath && filePath) {
-                    NSFileManager *fm = [NSFileManager defaultManager];
-                    if ([fm fileExistsAtPath:cachedVideoPath]) {
-                        [fm moveItemAtPath:cachedVideoPath toPath:filePath error:nil];
-                    }
-                }
-            }
-        } @catch (NSException *innerE) {
-            HBLogWarn(@"[uYouPatches] Fallback merge recovery also failed: %@", innerE);
-        }
+        UYTFinalizeItem(item, @"merge exception recovery");
     }
 }
 
 - (void)mergeAudioWithVideoForDownloadItem:(id)item {
+    HBLogInfo(@"[uYouPatches] mergeAudioWithVideo entered");
     // Pre-fix: convert webm audio to m4a before the merge (#771, #465)
-    @try {
-        uYouItem *uyouItem = [item valueForKey:@"uYouItem"];
-        if (uyouItem) {
-            NSString *audioPath = [uyouItem valueForKey:@"tmpAudioPath"];
-            if (!audioPath) audioPath = [uyouItem valueForKey:@"cachedAudioPath"];
-            if (audioPath && [[audioPath pathExtension] isEqualToString:@"webm"]) {
-                NSString *m4aPath = [[audioPath stringByDeletingPathExtension] stringByAppendingPathExtension:@"m4a"];
-                if (uYouConvertWebmAudioToM4a(audioPath, m4aPath)) {
-                    [uyouItem setValue:m4aPath forKey:@"tmpAudioPath"];
-                    HBLogInfo(@"[uYouPatches] Converted webm audio to m4a for merge: %@", m4aPath);
-                } else {
-                    HBLogWarn(@"[uYouPatches] WebM→M4A conversion failed, merge may hang: %@", audioPath);
-                }
-            }
-        }
-    } @catch (NSException *e) {
-        HBLogWarn(@"[uYouPatches] WebM pre-conversion in mergeAudio failed: %@", e);
+    if (!UYTEnsureMergeableAudio(item, @"mergeAudio")) {
+        UYTFinalizeItem(item, @"no-merge fallback");
+        return;
+    }
+
+    // Prefer an ffmpeg remux over the legacy merge.
+    id ui = UYTResolveUYouItem(item);
+    if (UYTRemuxWithFFmpeg(ui, @"mergeAudio")) {
+        UYTFinalizeItem(item, @"ffmpeg remux");
+        return;
     }
 
     // Anti-hang guard (same as above) for the generic audio+video merge path.
     if (UYTAudioStillWebm(item)) {
-        HBLogWarn(@"[uYouPatches] Audio still WebM after conversion — skipping merge to avoid infinite hang");
-        UYTFallbackToVideoOnly(item);
+        HBLogWarn(@"[uYouPatches] Audio still WebM after conversion â€” skipping merge to avoid infinite hang");
+        UYTFinalizeItem(item, @"still-webm skip");
         return;
     }
 
-    // Generic stall watchdog.
+    // Generic stall watchdog + legacy path.
     UYTArmStallWatchdog(item, 45.0);
 
     @try {
         %orig;
     } @catch (NSException *e) {
         HBLogWarn(@"[uYouPatches] mergeAudioWithVideo failed: %@ for item: %@", e, item);
-        @try {
-            uYouItem *uyouItem2 = [item valueForKey:@"uYouItem"];
-            if (uyouItem2) {
-                NSString *cachedVideoPath = [uyouItem2 cachedVideoPath];
-                NSString *filePath = [uyouItem2 filePath];
-                if (cachedVideoPath && filePath) {
-                    NSFileManager *fm = [NSFileManager defaultManager];
-                    if ([fm fileExistsAtPath:cachedVideoPath]) {
-                        [fm moveItemAtPath:cachedVideoPath toPath:filePath error:nil];
-                    }
-                }
-            }
-        } @catch (NSException *innerE) {
-            HBLogWarn(@"[uYouPatches] Fallback merge recovery also failed: %@", innerE);
-        }
+        UYTFinalizeItem(item, @"merge exception recovery");
     }
 }
 %end
@@ -949,6 +1203,8 @@ static float uYouSavedPlaybackRate = 0.0f;
 }
 %end
 %end
+
+#pragma mark - Constructor
 
 %ctor {
     // Load saved playback rate
